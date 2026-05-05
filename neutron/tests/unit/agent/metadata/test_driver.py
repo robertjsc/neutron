@@ -115,6 +115,10 @@ class TestMetadataDriverProcess(base.BaseTestCase):
         self.mock_conf_obsolete = mock.patch.object(
             driver_base.HaproxyConfiguratorBase,
             'is_config_file_obsolete').start()
+        # By default, assume the target namespace exists. Tests that
+        # exercise the missing-namespace race path override this.
+        self.mock_ns_exists = mock.patch.object(
+            ip_lib, 'network_namespace_exists', return_value=True).start()
 
     def test_after_router_updated_called_on_agent_process_update(self):
         with mock.patch.object(metadata_driver, 'after_router_updated') as f,\
@@ -329,6 +333,48 @@ class TestMetadataDriverProcess(base.BaseTestCase):
         error_log.assert_called_once()
         process_monitor.register.assert_not_called()
         self.assertNotIn(network_id, metadata_driver.MetadataDriver.monitors)
+
+    @mock.patch.object(driver_base.LOG, 'info')
+    def test_spawn_metadata_proxy_skips_when_namespace_missing(
+            self, info_log):
+        # Reproduces the race between a router/network removal (which
+        # tears down the qrouter-XXX namespace) and a delayed call to
+        # spawn_monitored_metadata_proxy() (e.g. from the HA keepalived
+        # state-change greenthread or ProcessMonitor's periodic respawn).
+        # Without the guard, this would invoke 'ip netns exec qrouter-XXX
+        # ... haproxy ...' and fail with:
+        #   Cannot open network namespace "qrouter-XXX": No such file
+        self.mock_ns_exists.return_value = False
+        process_instance = mock.Mock(active=False)
+        router_id = _uuid()
+        ns_name = 'qrouter-%s' % router_id
+        # Pre-seed monitor entries to make sure the guard cleans them up.
+        metadata_driver.MetadataDriver.monitors[router_id] = process_instance
+        self.addCleanup(
+            metadata_driver.MetadataDriver.monitors.pop, router_id, None)
+        with mock.patch.object(metadata_driver.MetadataDriver,
+                               '_get_metadata_proxy_process_manager',
+                               return_value=process_instance):
+            process_monitor = mock.Mock()
+            metadata_driver.MetadataDriver.spawn_monitored_metadata_proxy(
+                process_monitor,
+                ns_name,
+                self.METADATA_PORT,
+                cfg.CONF,
+                router_id=router_id)
+
+        # We must not have tried to actually start haproxy in the
+        # missing namespace.
+        process_instance.enable.assert_not_called()
+        # No new monitor entry registered.
+        process_monitor.register.assert_not_called()
+        # And any stale entry was unregistered, so ProcessMonitor will
+        # not loop trying to respawn it forever.
+        process_monitor.unregister.assert_called_once_with(
+            router_id, driver_base.METADATA_SERVICE_NAME)
+        self.assertNotIn(router_id, metadata_driver.MetadataDriver.monitors)
+        info_log.assert_called_once()
+        self.mock_ns_exists.assert_called_with(ns_name)
 
     def test_create_config_file_wrong_user(self):
         with mock.patch('pwd.getpwnam', side_effect=KeyError):

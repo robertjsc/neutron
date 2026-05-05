@@ -286,6 +286,32 @@ class MetadataDriverBase(object, metaclass=abc.ABCMeta):
                 # Do not use the address or interface when DAD fails
                 bind_address_v6 = bind_interface = None
 
+        uuid = network_id or router_id
+
+        # Guard against a race with router/network removal: by the time we
+        # actually get here (e.g. from a delayed HA keepalived state-change
+        # greenthread, or from ProcessMonitor's periodic respawn), the
+        # namespace we are about to "ip netns exec" into may already have
+        # been torn down by a concurrent _router_removed/disable_isolated_
+        # metadata_proxy. Spawning haproxy in a missing namespace yields
+        # 'Cannot open network namespace ...: No such file or directory'
+        # (exit 255) and leaves a noisy stale error in the logs while the
+        # ProcessMonitor keeps trying to respawn it.
+        # This check must come before is_config_file_obsolete / destroy so
+        # we don't call destroy (which also runs inside the netns) on an
+        # already-gone namespace, and to avoid a double-unregister.
+        if ns_name and not ip_lib.network_namespace_exists(ns_name):
+            LOG.info("Skipping metadata proxy spawn for %(uuid)s: "
+                     "namespace %(ns)s no longer exists (likely deleted "
+                     "concurrently).",
+                     {"uuid": uuid, "ns": ns_name})
+            # Make sure we don't leave a stale monitor entry that would
+            # cause ProcessMonitor to keep trying to respawn into the
+            # missing namespace.
+            monitor.unregister(uuid, METADATA_SERVICE_NAME)
+            cls.monitors.pop(uuid, None)
+            return
+
         # If the HAProxy running instance configuration is different from
         # the one passed in this call, the HAProxy is stopped. The new
         # configuration will be written to the disk and a new instance
@@ -298,7 +324,6 @@ class MetadataDriverBase(object, metaclass=abc.ABCMeta):
             cls.destroy_monitored_metadata_proxy(
                 monitor, haproxy_cfg.resource_id, conf, ns_name)
 
-        uuid = network_id or router_id
         callback = cls._get_metadata_proxy_callback(
             bind_address, port, conf,
             network_id=network_id, router_id=router_id,
