@@ -68,6 +68,7 @@ class BaseTestProcessMonitor(base.BaseTestCase):
 
     def get_monitored_process(self, uuid, service=None):
         monitored_process = mock.Mock()
+        monitored_process.namespace = None
         self.pmonitor.register(uuid=uuid,
                                service_name=service,
                                monitored_process=monitored_process)
@@ -114,6 +115,59 @@ class TestProcessMonitor(BaseTestProcessMonitor):
     def test_unregister_unknown_process(self):
         self.pmonitor.unregister(TEST_UUID, None)
         self.assertEqual(len(self.pmonitor._monitored_processes), 0)
+
+    def test_respawn_action_skipped_when_unregistered(self):
+        # Race: _check_child_processes saw the process as inactive and
+        # scheduled a respawn, but before _respawn_action ran another
+        # greenthread (e.g. destroy_monitored_metadata_proxy from
+        # router/network removal) called unregister(). The old code did
+        # self._monitored_processes[service_id].enable(), which raised a
+        # KeyError. The new code must just no-op.
+        pm = self.get_monitored_process(TEST_UUID)
+        service_id = ep.ServiceId(TEST_UUID, None)
+        # Simulate the concurrent unregister() before respawn runs.
+        self.pmonitor.unregister(TEST_UUID, None)
+        # Should not raise, and must not call enable() on the (now
+        # detached) process manager.
+        self.pmonitor._respawn_action(service_id)
+        pm.enable.assert_not_called()
+
+    def test_respawn_action_skipped_when_namespace_missing(self):
+        # Race: by the time we go to respawn, the namespace the process
+        # was running inside (e.g. qrouter-XXX) has been deleted by a
+        # concurrent router removal. Respawning would just produce
+        # 'Cannot open network namespace ...' on every check interval.
+        # The respawn must be skipped and the entry dropped.
+        pm = self.get_monitored_process(TEST_UUID)
+        pm.namespace = 'qrouter-does-not-exist'
+        service_id = ep.ServiceId(TEST_UUID, None)
+        with mock.patch.object(ip_lib, 'network_namespace_exists',
+                               return_value=False) as mock_ns_exists:
+            self.pmonitor._respawn_action(service_id)
+        mock_ns_exists.assert_called_once_with('qrouter-does-not-exist')
+        pm.enable.assert_not_called()
+        self.assertNotIn(service_id, self.pmonitor._monitored_processes)
+
+    def test_respawn_action_runs_when_namespace_exists(self):
+        pm = self.get_monitored_process(TEST_UUID)
+        pm.namespace = 'qrouter-still-here'
+        service_id = ep.ServiceId(TEST_UUID, None)
+        with mock.patch.object(ip_lib, 'network_namespace_exists',
+                               return_value=True):
+            self.pmonitor._respawn_action(service_id)
+        pm.enable.assert_called_once_with()
+        self.assertIn(service_id, self.pmonitor._monitored_processes)
+
+    def test_respawn_action_runs_when_no_namespace(self):
+        # Processes that don't run inside a netns (pm.namespace is None)
+        # must still be respawned normally.
+        pm = self.get_monitored_process(TEST_UUID)
+        pm.namespace = None
+        service_id = ep.ServiceId(TEST_UUID, None)
+        with mock.patch.object(ip_lib, 'network_namespace_exists') as mock_ne:
+            self.pmonitor._respawn_action(service_id)
+        mock_ne.assert_not_called()
+        pm.enable.assert_called_once_with()
 
 
 class TestProcessManager(base.BaseTestCase):

@@ -294,10 +294,37 @@ class ProcessMonitor(object):
         action_function(service_id)
 
     def _respawn_action(self, service_id):
+        # The monitored process may have been unregistered in another
+        # greenthread (e.g. by destroy_monitored_metadata_proxy running as
+        # part of a router/network removal) between the time
+        # _check_child_processes saw it as inactive and now. Use .get()
+        # so we don't blow up with a KeyError, and skip the respawn if it
+        # is gone -- there is no longer anything (or any namespace) to
+        # respawn into.
+        pm = self._monitored_processes.get(service_id)
+        if pm is None:
+            LOG.debug("Skipping respawn of %(service)s for uuid %(uuid)s: "
+                      "no longer monitored (likely concurrently "
+                      "unregistered).",
+                      {'service': service_id.service,
+                       'uuid': service_id.uuid})
+            return
+        # Don't try to respawn into a namespace that has been deleted
+        # underneath us; that just produces 'Cannot open network
+        # namespace ...' errors on every check interval.
+        ns_name = getattr(pm, 'namespace', None)
+        if ns_name and not ip_lib.network_namespace_exists(ns_name):
+            LOG.info("Skipping respawn of %(service)s for uuid %(uuid)s: "
+                     "namespace %(ns)s no longer exists.",
+                     {'service': service_id.service,
+                      'uuid': service_id.uuid,
+                      'ns': ns_name})
+            self._monitored_processes.pop(service_id, None)
+            return
         LOG.warning("Respawning %(service)s for uuid %(uuid)s",
                     {'service': service_id.service,
                      'uuid': service_id.uuid})
-        self._monitored_processes[service_id].enable()
+        pm.enable()
 
     def _exit_action(self, service_id):
         LOG.error("Exiting agent as programmed in check_child_processes_"
